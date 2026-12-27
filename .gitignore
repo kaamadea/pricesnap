@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Frontend (Next.js / Node)
+node_modules/
+frontend/.next/
+frontend/out/
+
+# Backend (Java / Maven)
+backend/target/
+*.jar
+*.war
+*.class
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# Playwright
+tests/e2e/playwright-report/
+tests/e2e/test-results/
