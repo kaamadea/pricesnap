@@ -40,6 +40,7 @@ type CompareResponse = {
   priceDiffPercent: number | null;
   verdict: string;
   verdictReason: string;
+  sessionStatus?: string;
   comparedAt: string;
   offers: Offer[];
 };
@@ -134,6 +135,9 @@ export default function ScanPage() {
       }
       const data = (await res.json()) as CompareResponse;
       setComparison(data);
+      if (data.sessionStatus) {
+        setScan((prev) => (prev ? { ...prev, status: data.sessionStatus! } : prev));
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Terjadi kesalahan saat membandingkan.");
     } finally {

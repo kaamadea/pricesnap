@@ -2,9 +2,13 @@ package com.pricesnap.backend.service;
 
 import com.pricesnap.backend.entity.MarketplaceSource;
 import com.pricesnap.backend.entity.OcrExtraction;
+import com.pricesnap.backend.entity.PriceComparison;
+import com.pricesnap.backend.entity.PriceSnapshot;
 import com.pricesnap.backend.entity.ScanSession;
 import com.pricesnap.backend.repository.MarketplaceSourceRepository;
 import com.pricesnap.backend.repository.OcrExtractionRepository;
+import com.pricesnap.backend.repository.PriceComparisonRepository;
+import com.pricesnap.backend.repository.PriceSnapshotRepository;
 import com.pricesnap.backend.repository.ScanSessionRepository;
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -31,17 +35,23 @@ public class ScanComparisonService {
     private final ScanSessionRepository scanSessionRepository;
     private final OcrExtractionRepository ocrExtractionRepository;
     private final MarketplaceSourceRepository sourceRepository;
+    private final PriceComparisonRepository comparisonRepository;
+    private final PriceSnapshotRepository snapshotRepository;
     private final Path uploadDir;
 
     public ScanComparisonService(
         ScanSessionRepository scanSessionRepository,
         OcrExtractionRepository ocrExtractionRepository,
         MarketplaceSourceRepository sourceRepository,
+        PriceComparisonRepository comparisonRepository,
+        PriceSnapshotRepository snapshotRepository,
         @Value("${pricesnap.upload-dir}") String uploadDir
     ) {
         this.scanSessionRepository = scanSessionRepository;
         this.ocrExtractionRepository = ocrExtractionRepository;
         this.sourceRepository = sourceRepository;
+        this.comparisonRepository = comparisonRepository;
+        this.snapshotRepository = snapshotRepository;
         this.uploadDir = Path.of(uploadDir);
     }
 
@@ -84,6 +94,7 @@ public class ScanComparisonService {
     public record CompareResponse(
         UUID comparisonId,
         UUID scanId,
+        String sessionStatus,
         BigDecimal offlineEffectivePrice,
         BigDecimal bestOnlinePrice,
         BigDecimal priceDiffAmount,
@@ -133,11 +144,7 @@ public class ScanComparisonService {
         );
         ocrExtractionRepository.save(ocr);
 
-        return new ScanResponse(
-            scanId,
-            session.getStatus(),
-            toOcrDto(ocr)
-        );
+        return new ScanResponse(scanId, session.getStatus(), toOcrDto(ocr));
     }
 
     @Transactional(readOnly = true)
@@ -179,43 +186,37 @@ public class ScanComparisonService {
         scanSessionRepository.save(session);
 
         UUID comparisonId = UUID.randomUUID();
-        if (offers.isEmpty()) {
-            return new CompareResponse(
-                comparisonId,
-                scanId,
-                req.offlinePrice(),
-                null,
-                null,
-                null,
-                "INSUFFICIENT_DATA",
-                "Belum ada penawaran online yang memenuhi kriteria pencocokan.",
-                Instant.now(),
-                List.of()
-            );
-        }
+        Instant comparedAt = Instant.now();
 
-        BigDecimal bestOnline = offers.get(0).price();
-        BigDecimal diffAmount = req.offlinePrice().subtract(bestOnline);
-        BigDecimal diffPercent = diffAmount
-            .abs()
-            .multiply(BigDecimal.valueOf(100))
-            .divide(req.offlinePrice(), 2, RoundingMode.HALF_UP);
-
+        BigDecimal bestOnline = offers.isEmpty() ? null : offers.get(0).price();
+        BigDecimal diffAmount = null;
+        BigDecimal diffPercent = null;
         String verdict;
         String reason;
-        BigDecimal threshold = req.offlinePrice().multiply(BigDecimal.valueOf(0.03));
-        if (diffAmount.abs().compareTo(threshold) <= 0) {
-            verdict = "SIMILAR_PRICE";
-            reason = "Selisih harga offline dan online berada dalam rentang wajar (<= 3%).";
-        } else if (bestOnline.compareTo(req.offlinePrice()) < 0) {
-            verdict = "ONLINE_CHEAPER";
-            reason = "Harga online terbaik lebih murah " + diffPercent + "% dibanding label offline.";
+
+        if (bestOnline == null) {
+            verdict = "INSUFFICIENT_DATA";
+            reason = "Belum ada penawaran online yang memenuhi kriteria pencocokan.";
         } else {
-            verdict = "OFFLINE_CHEAPER";
-            reason = "Harga label offline lebih murah " + diffPercent + "% dibanding penawaran online.";
+            diffAmount = req.offlinePrice().subtract(bestOnline);
+            diffPercent = diffAmount
+                .abs()
+                .multiply(BigDecimal.valueOf(100))
+                .divide(req.offlinePrice(), 2, RoundingMode.HALF_UP);
+            BigDecimal threshold = req.offlinePrice().multiply(BigDecimal.valueOf(0.03));
+            if (diffAmount.abs().compareTo(threshold) <= 0) {
+                verdict = "SIMILAR_PRICE";
+                reason = "Selisih harga offline dan online berada dalam rentang wajar (<= 3%).";
+            } else if (bestOnline.compareTo(req.offlinePrice()) < 0) {
+                verdict = "ONLINE_CHEAPER";
+                reason = "Harga online terbaik lebih murah " + diffPercent + "% dibanding label offline.";
+            } else {
+                verdict = "OFFLINE_CHEAPER";
+                reason = "Harga label offline lebih murah " + diffPercent + "% dibanding penawaran online.";
+            }
         }
 
-        return new CompareResponse(
+        PriceComparison comparison = new PriceComparison(
             comparisonId,
             scanId,
             req.offlinePrice(),
@@ -224,7 +225,46 @@ public class ScanComparisonService {
             diffPercent,
             verdict,
             reason,
-            Instant.now(),
+            comparedAt
+        );
+        comparisonRepository.save(comparison);
+
+        for (OfferDto offer : offers) {
+            MarketplaceSource source = sources.stream()
+                .filter(s -> s.getCode().equals(offer.sourceCode()))
+                .findFirst()
+                .orElse(null);
+            if (source == null) continue;
+
+            PriceSnapshot snapshot = new PriceSnapshot(
+                UUID.randomUUID(),
+                comparisonId,
+                source.getId(),
+                "stub-" + offer.sourceCode().toLowerCase(Locale.ROOT),
+                offer.title(),
+                offer.url(),
+                offer.sellerName(),
+                offer.isOfficialStore(),
+                offer.price(),
+                offer.currency(),
+                offer.priceCondition(),
+                BigDecimal.valueOf(offer.matchScore()),
+                comparedAt
+            );
+            snapshotRepository.save(snapshot);
+        }
+
+        return new CompareResponse(
+            comparisonId,
+            scanId,
+            session.getStatus(),
+            req.offlinePrice(),
+            bestOnline,
+            diffAmount,
+            diffPercent,
+            verdict,
+            reason,
+            comparedAt,
             offers
         );
     }
@@ -250,7 +290,10 @@ public class ScanComparisonService {
             || "BLIBLI".equals(src.getCode())
             || "OFFICIAL_WEB".equals(src.getCode());
         double score = sku.isBlank() ? 0.82 : 0.94;
-        String title = (brand + " " + name + (sku.isBlank() ? "" : " " + sku)).trim();
+        String baseTitle = name.toLowerCase(Locale.ROOT).startsWith(brand.toLowerCase(Locale.ROOT))
+            ? name
+            : (brand + " " + name);
+        String title = (baseTitle + (sku.isBlank() ? "" : " " + sku)).trim();
         return new OfferDto(
             src.getCode(),
             src.getDisplayName(),
